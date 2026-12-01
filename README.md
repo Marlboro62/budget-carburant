@@ -310,4 +310,4 @@ Les questions et les problèmes passent par les
 
 ## Licence
 
-[MIT](LICENSE)
+[MIT](LICENSE) © 2026 Marlboro62
