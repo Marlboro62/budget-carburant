@@ -17,7 +17,7 @@
  * Style repris de la carte Enedis Linky New (content-card-linky-new), du même auteur.
  */
 
-const CARD_VERSION = "1.3.0";
+const CARD_VERSION = "1.3.1";
 
 /* ------------------------------------------------------------- affichage */
 
@@ -1493,7 +1493,29 @@ class BudgetCarburantCardEditor extends makeEditor(SCHEMA, LABELS, PLEINS_DEFAUL
   }
 }
 
-/* ------------------------------------------------------ diagnostic moteur (Torque) */
+/* ------------------------------------------------------ diagnostic moteur (Torque, OBD2HA) */
+
+/* Intégration OBD2HA (obd2ha) : ses capteurs n'ont pas d'attribut « pid ». Ils sont reconnus par leur nom, tel que l'application
+ * l'envoie : dans l'identifiant de l'entité, sinon dans son nom affiché. */
+const OH_PIDS = {
+  vitesse_du_vehicule: "k0d", vitesse_gps: "kff1001", regime_moteur: "k0c", charge_moteur: "k04", position_des_gaz: "k11",
+  temperature_du_liquide_de_refroidissement: "k05", temperature_d_air_d_admission: "k0f", temperature_d_huile_moteur: "k5c",
+  niveau_de_carburant: "k2f", distance_avec_voyant_moteur_allume: "k21", distance_depuis_effacement_des_codes: "k31",
+  tension_adaptateur_obd: "kff1238", tension_du_module_de_controle: "k42", distance_du_trajet: "kff1204",
+  consommation_moyenne_du_trajet: "kff1208", consommation_instantanee: "kff1207", avance_a_l_allumage: "k0e",
+  debit_massique_d_air: "k10", pression_du_collecteur_d_admission: "k0b", temperature_catalyseur_banc_1_capteur_1: "k3c",
+  correction_carburant_banc_1_court_terme: "k06", correction_carburant_banc_1_long_terme: "k07",
+  correction_carburant_banc_2_court_terme: "k08", correction_carburant_banc_2_long_terme: "k09",
+  tension_o2_banc_1_capteur_1: "kff1214", tension_o2_banc_1_capteur_2: "kff1215", temps_roule_du_trajet: "kff1266",
+};
+const ohSlug = (t) => String(t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+/** Noms possibles d'une mesure OBD2HA, sans le nom de la voiture. */
+const ohNames = (id, friendly, dev) => {
+  const car = ohSlug(dev?.name), user = ohSlug(dev?.name_by_user);
+  const cut = (s) => { for (const p of [user, car]) if (p && s.startsWith(`${p}_`)) return s.slice(p.length + 1); return s; };
+  return [cut(id.split(".")[1].replace(/^obd2ha_/, "")), cut(ohSlug(friendly))];
+};
+const ohPid = (names) => names.map((n) => OH_PIDS[n]).find(Boolean) || "";
 
 /** Carte « Diagnostic moteur » : santé du moteur de chaque véhicule suivi par l'intégration Torque OBD-II
  *  (torque_obd). Les capteurs sont reconnus par leur code PID (attribut « pid », ex. « kc » = régime),
@@ -1518,7 +1540,7 @@ const DIAG_ROLES = [
   ["coolant", ["k05", "k67"], /temp\w*\s+(du\s+)?liquide\s+(de\s+)?refroid|coolant/],
   ["oil", ["k5c"], /temp\w*\s+(d'?\s*)?huile|oil\s+temp/],
   ["iat", ["k0f", "k68"], /temp\w*\s+(d'?\s*)?air\s+(d'?\s*)?admission/],
-  ["cat", ["k3c"], /catalyseur/],
+  ["cat", ["k3c"], /^(?!.*chauffe).*catalyseur/],
   ["rpm", ["k0c"], /regime\s+moteur$/],
   ["idle_target", [], /(consigne\s+(de\s+)?ralenti|ralenti\s+consigne)/],
   ["speed", ["k0d"], /^vitesse$/],
@@ -1538,7 +1560,7 @@ const DIAG_ROLES = [
   ["clear_km", ["k31"], null],
   ["oil_quality", [], /qualite\s+(d'?)?huile/],
   ["oil_level", [], /niveau\s+(d'?)?huile/],
-  ["irregular", [], /irregularite/],
+  ["irregular", [], /^(?!.*seuil).*irregularite/],
   ["trip_km", ["kff1204"], null],
   ["trip_time", ["kff1266"], null],
   ["trip_idle", ["kff1298"], null],
@@ -1546,22 +1568,24 @@ const DIAG_ROLES = [
 ];
 
 const DIAG = {
-  /** Véhicules de l'intégration torque_obd : { id, name, roles: {rôle: entité}, misfire: [], knock: [], link }. */
+  /** Véhicules des intégrations obd2ha et torque_obd : { id, name, roles: {rôle: entité}, misfire: [], knock: [], link }. */
   vehicles(hass) {
     const reg = hass?.entities || {}, devs = hass?.devices || {}, st = hass?.states || {};
     const byDev = {};
-    for (const [id, e] of Object.entries(reg)) if (e.platform === "torque_obd" && st[id] && e.device_id) (byDev[e.device_id] ||= []).push(id);
-    return Object.entries(byDev).map(([d, ids]) => {
+    for (const [id, e] of Object.entries(reg)) if (["torque_obd", "obd2ha"].includes(e.platform) && st[id] && e.device_id) (byDev[e.device_id] ||= []).push(id);
+    const found = Object.entries(byDev).map(([d, ids]) => {
+      const oh = reg[ids[0]].platform === "obd2ha";
       const dev = devs[d] || {};
       const name = dev.name_by_user || dev.name || "Véhicule";
       const devName = plain(dev.name || "");
       const short = (id) => plain(st[id]?.attributes?.friendly_name || id).replace(devName, "").replace(/^[\s-]+|[\s-]+$/g, "").replace(/^.*\s-\s/, "");
       const roles = {}, misfire = [], knock = [];
       const sensors = ids.filter((id) => id.startsWith("sensor."));
+      const pidOf = (id) => (oh ? ohPid(ohNames(id, st[id].attributes?.friendly_name, dev)) : String(st[id].attributes?.pid || "").toLowerCase());
       for (const [role, pids, re] of DIAG_ROLES) {
-        let hit = pids.map((p) => sensors.find((id) => normPid(st[id].attributes?.pid) === p)).find(Boolean);
+        let hit = pids.map((p) => sensors.find((id) => normPid(pidOf(id)) === p)).find(Boolean);
         // PID constructeur d'abord quand il existe sous ce nom (souvent plus juste que le PID générique)
-        const custom = re ? sensors.find((id) => !/^k[0-9a-f]+$/.test(String(st[id].attributes?.pid || "").toLowerCase()) && re.test(short(id))) : null;
+        const custom = re ? sensors.find((id) => !/^k[0-9a-f]+$/.test(pidOf(id)) && re.test(short(id))) : null;
         if (custom && ["battery", "o2_up", "o2_down", "coolant", "oil", "idle_target", "inj"].includes(role)) hit = custom;
         roles[role] = hit || custom || (re ? sensors.find((id) => re.test(short(id))) : null) || null;
       }
@@ -1569,13 +1593,17 @@ const DIAG = {
         const n = short(id);
         let m = /rat[eé]s?\s+(d'?allumage\s+)?(cyl\w*)\s*(\d+)/.exec(n);
         if (m) misfire.push({ id, cyl: Number(m[3]) });
-        m = /cliquetis\s+(cyl\w*)\s*(\d+)/.exec(n);
+        m = /bruit/.test(n) ? null : /cliquetis\s+(cyl\w*)\s*(\d+)/.exec(n); // le bruit du capteur (V) n'est pas un retrait d'avance
         if (m) knock.push({ id, cyl: Number(m[2]) });
       }
       misfire.sort((a, b) => a.cyl - b.cyl); knock.sort((a, b) => a.cyl - b.cyl);
       const link = ids.find((id) => id.startsWith("binary_sensor.") && st[id].attributes?.device_class === "connectivity") || null;
-      return { id: d, name, roles, misfire, knock, link };
-    }).sort((a, b) => a.name.localeCompare(b.name, "fr"));
+      // OBD2HA : état du voyant moteur, dans les attributs du capteur « Codes défaut »
+      const codes = oh ? sensors.find((id) => typeof st[id].attributes?.voyant_moteur === "boolean") || null : null;
+      return { id: d, name, oh, roles, misfire, knock, link, codes };
+    });
+    // l'appareil « Dangers signalés » d'OBD2HA n'est pas une voiture ; une voiture suivie deux fois n'est gardée que par OBD2HA
+    return found.filter((v) => (v.oh ? v.link : !found.some((x) => x.oh && x.link && plain(x.name) === plain(v.name)))).sort((a, b) => a.name.localeCompare(b.name, "fr"));
   },
 
   /** Contrôles : statut ok | warn | bad | info (moteur en chauffe), ou null sans données. */
@@ -1592,7 +1620,7 @@ const DIAG = {
     return { n: keep.length, up, down, mean, status };
   },
 
-  checks(v, num, connected = null, lam = null) {
+  checks(v, num, connected = null, lam = null, milOn = null) {
     const r = v.roles, rpm0 = num(r.rpm);
     // Torque déconnecté : les valeurs sont figées (voiture garée), le moteur n'est pas jugé tournant
     const running = connected !== false && rpm0 !== null && rpm0 > 300;
@@ -1618,7 +1646,7 @@ const DIAG = {
     const kn = v.knock.map((k) => Math.abs(num(k.id) ?? 0));
     if (v.knock.length) { const mx = Math.max(...kn); out.knock = mx === 0 ? "ok" : mx <= 3 ? "warn" : "bad"; }
     const mil = num(r.mil_km);
-    if (mil !== null) out.mil = mil > 0 ? "bad" : "ok";
+    if (mil !== null || milOn !== null) out.mil = mil > 0 || milOn ? "bad" : "ok";
     // Torque déconnecté : valeurs figées depuis l'arrêt, seul le voyant moteur (mémorisé par le calculateur) reste jugé
     if (connected === false) {
       for (const k of Object.keys(out)) if (k !== "mil") delete out[k];
@@ -1713,22 +1741,24 @@ class BudgetCarburantDiagnosticCard extends HTMLElement {
     const want = plain(c.vehicle);
     const list = want ? this._list.filter((v) => v.id === c.vehicle || plain(v.name) === want) : this._list;
     const v = list.find((x) => x.id === this._veh) || list[0];
-    const ids = v ? [...Object.values(v.roles), ...v.misfire.map((m) => m.id), ...v.knock.map((k) => k.id), v.link] : [];
+    const ids = v ? [...Object.values(v.roles), ...v.misfire.map((m) => m.id), ...v.knock.map((k) => k.id), v.link, v.codes] : [];
     const sig = `${c.theme}|${this._hass.themes?.darkMode}|${v?.id}|${list.length}|${Math.floor(Date.now() / 6e4)}|` + ids.map((id) => this._st(id)?.state ?? "-").join("|");
     if (sig === this._sig) return;
     this._sig = sig;
     const theme = themeClass(c.theme, this._hass);
     const head = `${STYLE}${DIAG_STYLE}`;
     if (!v) {
-      this.shadowRoot.innerHTML = `${head}<ha-card class="${theme}"${hcHpStyle(c)}><div class="empty"><span>Aucun véhicule Torque trouvé</span>
-        <small>Installez l'intégration Torque OBD-II, ajoutez un véhicule dans Paramètres › Appareils et services, puis roulez avec Torque Pro.</small></div></ha-card>`;
+      this.shadowRoot.innerHTML = `${head}<ha-card class="${theme}"${hcHpStyle(c)}><div class="empty"><span>Aucun véhicule trouvé</span>
+        <small>Installez l'intégration OBD2HA ou Torque OBD-II, puis roulez avec l'application pour que la voiture apparaisse.</small></div></ha-card>`;
       return;
     }
     const r = v.roles, num = (id) => this._num(id);
     const linkSt0 = this._st(v.link);
     const conn0 = linkSt0 ? linkSt0.state === "on" : null;
+    const milOn = v.codes ? this._st(v.codes)?.attributes?.voyant_moteur ?? null : null;
+    const src = v.oh ? "OBD2HA" : "Torque";
     const lam = this._lam?.veh === v.id && Date.now() - this._lam.at < 5 * 60e3 ? this._lam.res : null;
-    const { out, running, rpm, bat, warm } = DIAG.checks(v, num, conn0, lam);
+    const { out, running, rpm, bat, warm } = DIAG.checks(v, num, conn0, lam, milOn);
     if (running && r.o2_up && r.o2_down) this._loadLambda(v);
     const f = (id, d = 1) => fmt(num(id), d);
     const u = (id, d) => esc(this._unit(id, d));
@@ -1747,14 +1777,14 @@ class BudgetCarburantDiagnosticCard extends HTMLElement {
     const mil = num(r.mil_km);
     const [vCls, vIcon, vTitle] = !running ? ["off", "mdi:engine-off-outline", "Moteur arrêté"] : nBad ? ["bad", "mdi:alert-circle", "À vérifier"] : nWarn ? ["warn", "mdi:alert", "À surveiller"] : ["ok", "mdi:check-circle", "Rien à signaler"];
     const parts = [nOk ? `${nOk} contrôle${nOk > 1 ? "s" : ""} OK` : "", nWarn ? `${nWarn} à surveiller` : "", nBad ? `${nBad} à vérifier` : "",
-      mil !== null ? (mil > 0 ? `${fmt(mil, 0)} km parcourus voyant moteur allumé` : "voyant moteur éteint") : ""].filter(Boolean);
+      mil !== null ? (mil > 0 ? `${fmt(mil, 0)} km parcourus voyant moteur allumé` : milOn ? "voyant moteur allumé" : "voyant moteur éteint") : milOn !== null ? `voyant moteur ${milOn ? "allumé" : "éteint"}` : ""].filter(Boolean);
     const verdict = `<div class="dg-verdict ${vCls}"><ha-icon icon="${vIcon}"></ha-icon><div><b>${vTitle}</b>
-      <span>${running ? parts.join(" · ") : (connected === false ? "Torque déconnecté · dernières valeurs connues, figées depuis l'arrêt : elles ne sont pas jugées. Seul le voyant moteur reste suivi."
+      <span>${running ? parts.join(" · ") : (connected === false ? `${src} déconnecté · dernières valeurs connues, figées depuis l'arrêt : elles ne sont pas jugées. Seul le voyant moteur reste suivi.`
         : "Contact mis, moteur arrêté : la batterie est jugée au repos ; les sondes et le ralenti ne sont pas jugés.")}</span></div></div>`;
 
     // --- voyants
     const led = (status, label, id) => (status ? `<span class="dg-led ${status}"${id ? ` data-entity="${esc(id)}"` : ""}><i></i>${label}</span>` : "");
-    const leds = [led(out.mil, "Voyant moteur", r.mil_km), led(out.battery, "Batterie", r.battery || r.adapter),
+    const leds = [led(out.mil, "Voyant moteur", r.mil_km || v.codes), led(out.battery, "Batterie", r.battery || r.adapter),
       running && warm === false ? led("info", "En chauffe", r.coolant) : "", connected === null ? "" : led(connected ? "ok" : "off", connected ? "Connecté" : "Déconnecté", v.link)].join("");
 
     // --- températures
@@ -1811,7 +1841,7 @@ class BudgetCarburantDiagnosticCard extends HTMLElement {
     ]) : "";
 
     const tabs = list.length > 1 ? `<div class="dg-tabs">${list.map((x) => `<button data-veh="${esc(x.id)}" class="${x.id === v.id ? "on" : ""}">${esc(x.name)}</button>`).join("")}</div>` : "";
-    const subTxt = running ? `moteur tournant · ${fmt(rpm, 0)} tr/min` : connected === false ? "Torque déconnecté · moteur arrêté" : "moteur arrêté";
+    const subTxt = running ? `moteur tournant · ${fmt(rpm, 0)} tr/min` : connected === false ? `${src} déconnecté · moteur arrêté` : "moteur arrêté";
     this.shadowRoot.innerHTML = `${head}<ha-card class="${theme}"${hcHpStyle(c)}>
       <header><div class="brand"><ha-icon class="dg-ico" icon="mdi:engine-outline"></ha-icon><div><div class="title">${esc(c.title || DIAG_DEFAULTS.title)}</div>
         <div class="sub">${esc(v.name)} · ${subTxt}</div></div></div>${leds ? `<div class="dg-leds">${leds}</div>` : ""}</header>
@@ -1865,7 +1895,7 @@ const DIAG_STYLE = `<style>
 
 const DIAG_SCHEMA = [
   { name: "title", selector: { text: {} } },
-  { name: "vehicle", selector: { device: { integration: "torque_obd" } } },
+  { name: "vehicle", selector: { device: { filter: [{ integration: "obd2ha" }, { integration: "torque_obd" }] } } },
   { name: "show_live", selector: { boolean: {} } },
   { name: "show_trip", selector: { boolean: {} } },
   THEME_SELECT,
@@ -1901,8 +1931,8 @@ if (typeof customElements !== "undefined") {
   if (!window.customCards.some((c) => c.type === "budget-carburant-diagnostic-card")) {
     window.customCards.push({
       type: "budget-carburant-diagnostic-card",
-      name: "Diagnostic moteur (Torque)",
-      description: "Santé du moteur de chaque véhicule Torque OBD-II : températures, corrections carburant, sondes lambda, ratés et cliquetis, batterie, voyant moteur.",
+      name: "Diagnostic moteur (OBD2HA, Torque)",
+      description: "Santé du moteur de chaque véhicule OBD2HA ou Torque OBD-II : températures, corrections carburant, sondes lambda, ratés et cliquetis, batterie, voyant moteur.",
       preview: true,
     });
   }
